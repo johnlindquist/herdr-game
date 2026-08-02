@@ -13,7 +13,7 @@ import {
   type Lesson,
 } from "@/lib/lessons";
 import { BOOT_STEPS, LANDING, BOOTING, BADGES, ENDED } from "@/lib/copy";
-import { isTerminalLocked } from "@/lib/game-state";
+import { isTerminalLocked, terminalRedrawMessages } from "@/lib/game-state";
 import { stageLesson, fetchAgents, fetchSnapshot } from "@/lib/stage";
 
 type Phase = "landing" | "booting" | "playing" | "ended";
@@ -260,6 +260,20 @@ export default function Game() {
     };
   }, [phase, sandbox, lessonIdx, status, staging, stagingError, lesson, passLesson]);
 
+  // Unlocking can coincide with wterm's initial render or auto-resize. Nudge the
+  // real PTY after the overlay is gone so Herdr repaints visible terminal rows.
+  useEffect(() => {
+    if (phase !== "playing" || staging || stagingError || !connected) return;
+    const frame = requestAnimationFrame(() => {
+      const ws = wsRef.current;
+      const wt = wtRef.current;
+      if (!wt || ws?.readyState !== WebSocket.OPEN) return;
+      const dims = dimsRef.current ?? { cols: wt.cols, rows: wt.rows };
+      for (const message of terminalRedrawMessages(dims)) ws.send(message);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [phase, lessonIdx, staging, stagingError, connected]);
+
   // ── terminal wiring ──────────────────────────────────────────────────────
   const connectWs = useCallback(
     (wt: WTerm) => {
@@ -277,8 +291,7 @@ export default function Game() {
         setTimeout(() => {
           const d2 = dimsRef.current;
           if (ws.readyState === WebSocket.OPEN && d2) {
-            ws.send(`\x1b[RESIZE:${d2.cols};${d2.rows - 1}]`);
-            ws.send(`\x1b[RESIZE:${d2.cols};${d2.rows}]`);
+            for (const message of terminalRedrawMessages(d2)) ws.send(message);
           }
         }, 800);
       };

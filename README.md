@@ -36,9 +36,12 @@ pnpm test
 pnpm lint
 pnpm build
 pnpm smoke http://localhost:3000
+pnpm ui-smoke http://localhost:3000
 ```
 
-`pnpm smoke` crosses the real runtime boundary. It provisions a session and verifies boot, terminal attach, prompt identity, state snapshots, lesson staging, tab and pane exercises, both practice-agent kinds, prompt/wait transitions, blocked-state recovery, transcript reading, detach, and teardown.
+`pnpm smoke` crosses the real backend boundary. It provisions a session and verifies boot, terminal attach, prompt identity, state snapshots, lesson staging, tab and pane exercises, both practice-agent kinds, prompt/wait transitions, blocked-state recovery, transcript reading, detach, and teardown.
+
+`pnpm ui-smoke` uses `agent-browser` at a 1686×1178 viewport and fails unless wterm has nonzero dimensions and nonblank rendered rows before and after a staged lesson transition. It also asserts that the loading state makes the terminal inert.
 
 ## Architecture
 

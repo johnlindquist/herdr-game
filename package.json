@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dependencies": {
     "@vercel/sandbox": "^2.9.0",
