@@ -1,36 +1,53 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# learn-herdr
 
-## Getting Started
+An interactive browser game for learning [herdr](https://herdr.dev), the terminal workspace manager for AI coding agents.
 
-First, run the development server:
+The curriculum contains 34 hands-on lessons covering:
+
+- the prefix key and help overlay;
+- tabs, panes, workspaces, focus, zoom, resize, and navigation;
+- Herdr's CLI and socket API;
+- advanced multi-shortcut workflows;
+- agent operations: list, prompt, wait, blocked-state handling, logical keys, get, and read.
+
+Each player gets an isolated Herdr session. Lessons stage the topology they need and validate real Herdr state. The Agents chapter uses deterministic, credential-free `claude` and `codex` practice programs: Herdr still performs its real process detection, pane targeting, lifecycle reporting, prompting, waiting, key delivery, and transcript reading, but no provider account, API key, or paid model inference is used.
+
+## Development
+
+Requirements:
+
+- Node.js 20+
+- pnpm
+- Vercel credentials with Sandbox access, supplied through the environment or local Vercel OIDC configuration
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
+pnpm install
 pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Open <http://localhost:3000>.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+A prebuilt Sandbox snapshot is optional. Set `HERDR_SNAPSHOT_ID` to use one; otherwise the app provisions a cold session.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Verification
 
-## Learn More
+```bash
+pnpm test
+pnpm lint
+pnpm build
+pnpm smoke http://localhost:3000
+```
 
-To learn more about Next.js, take a look at the following resources:
+`pnpm smoke` crosses the real runtime boundary. It provisions a session and verifies boot, terminal attach, prompt identity, state snapshots, lesson staging, tab and pane exercises, both practice-agent kinds, prompt/wait transitions, blocked-state recovery, transcript reading, detach, and teardown.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+## Architecture
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- `components/game.tsx` — interactive curriculum and terminal UI
+- `lib/lessons.ts` — lesson definitions, setup contracts, and completion predicates
+- `lib/stage.ts` — browser-side lesson state reconciliation
+- `lib/sandbox-files.ts` — Herdr bridge and deterministic practice-agent fixture
+- `lib/provision.ts` — Vercel Sandbox provisioning
+- `scripts/smoke.mjs` — end-to-end runtime smoke suite
+- `tests/` — curriculum, safety boundary, copy, and lifecycle tests
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+The bridge accepts only exact lesson-staging command shapes. Agent setup is exposed as fixed practice states rather than arbitrary command execution.
