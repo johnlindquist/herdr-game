@@ -30,6 +30,7 @@ describe("player-facing copy hides the tech stack", () => {
   it("landing / boot / badge / ended / meta copy is clean", () => {
     for (const text of collectStrings(COPY)) {
       expect(text, `copy: "${text}"`).not.toMatch(BANNED);
+      expect(text, `copy: "${text}"`).not.toMatch(/\bgame\b/i);
     }
   });
 });

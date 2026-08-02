@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal, useTerminal } from "@wterm/react";
 import type { WTerm } from "@wterm/dom";
@@ -20,12 +21,6 @@ type Phase = "landing" | "booting" | "playing" | "ended";
 
 type SandboxInfo = { sandboxName: string; url: string; cold: boolean };
 
-const SHEEP = String.raw`      ,ww
-     wWWWWWWW_)
-     ` + "`" + String.raw`WWWWWW'
-      II  II`;
-
-
 export default function Game() {
   const [phase, setPhase] = useState<Phase>("landing");
   const [bootStep, setBootStep] = useState(0);
@@ -38,6 +33,7 @@ export default function Game() {
   const [status, setStatus] = useState<"active" | "passed">("active");
   const [showHint, setShowHint] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [terminalPainted, setTerminalPainted] = useState(false);
   const [staging, setStaging] = useState(false);
   const [stagingError, setStagingError] = useState<string | null>(null);
   const [stageAttempt, setStageAttempt] = useState(0);
@@ -57,6 +53,7 @@ export default function Game() {
   const passedRef = useRef<Set<string>>(passedIds);
   const stagingRef = useRef(false);
   const stagingErrorRef = useRef<string | null>(null);
+  const terminalPaintedRef = useRef(false);
 
   useEffect(() => {
     lessonIdxRef.current = lessonIdx;
@@ -66,14 +63,17 @@ export default function Game() {
     passedRef.current = passedIds;
     stagingRef.current = staging;
     stagingErrorRef.current = stagingError;
-  }, [lessonIdx, status, sandbox, phase, passedIds, staging, stagingError]);
+    terminalPaintedRef.current = terminalPainted;
+  }, [lessonIdx, status, sandbox, phase, passedIds, staging, stagingError, terminalPainted]);
 
   const lesson: Lesson | undefined = LESSONS[lessonIdx];
 
   const startStaging = useCallback(() => {
     stagingRef.current = true;
     stagingErrorRef.current = null;
+    terminalPaintedRef.current = false;
     setStagingError(null);
+    setTerminalPainted(false);
     setStaging(true);
     const active = document.activeElement;
     if (active instanceof HTMLElement && active.closest(".wterm")) {
@@ -268,6 +268,14 @@ export default function Game() {
       const ws = wsRef.current;
       const wt = wtRef.current;
       if (!wt || ws?.readyState !== WebSocket.OPEN) return;
+      const rows = wt.element.querySelectorAll(".term-row");
+      const hasVisibleText = Array.from(rows).some(
+        (row) => (row.textContent ?? "").trim().length > 0
+      );
+      if (hasVisibleText && !terminalPaintedRef.current) {
+        terminalPaintedRef.current = true;
+        setTerminalPainted(true);
+      }
       const dims = dimsRef.current ?? { cols: wt.cols, rows: wt.rows };
       for (const message of terminalRedrawMessages(dims)) ws.send(message);
     });
@@ -279,6 +287,8 @@ export default function Game() {
     (wt: WTerm) => {
       const sb = sandboxRef.current;
       if (!sb) return;
+      terminalPaintedRef.current = false;
+      setTerminalPainted(false);
       const wsUrl = sb.url.replace(/^https:/, "wss:").replace(/^http:/, "ws:") + "/term";
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
@@ -296,9 +306,29 @@ export default function Game() {
         }, 800);
       };
       ws.onmessage = (event: MessageEvent) => {
-        write(typeof event.data === "string" ? event.data : "");
+        const data = typeof event.data === "string" ? event.data : "";
+        write(data);
+        if (data && !stagingRef.current && !terminalPaintedRef.current) {
+          const waitForVisibleRows = (attempt: number) => {
+            requestAnimationFrame(() => {
+              if (stagingRef.current || wsRef.current !== ws || terminalPaintedRef.current) return;
+              const rows = wtRef.current?.element.querySelectorAll(".term-row");
+              const hasVisibleText =
+                !!rows && Array.from(rows).some((row) => (row.textContent ?? "").trim().length > 0);
+              if (hasVisibleText) {
+                terminalPaintedRef.current = true;
+                setTerminalPainted(true);
+              } else if (attempt < 120) {
+                setTimeout(() => waitForVisibleRows(attempt + 1), 16);
+              }
+            });
+          };
+          waitForVisibleRows(0);
+        }
       };
       ws.onclose = () => {
+        terminalPaintedRef.current = false;
+        setTerminalPainted(false);
         setConnected(false);
         wsRef.current = null;
         const l = LESSONS[lessonIdxRef.current];
@@ -359,30 +389,40 @@ export default function Game() {
   // ── screens ──────────────────────────────────────────────────────────────
   if (phase === "landing") {
     return (
-      <main className="flex min-h-screen flex-col items-center justify-center gap-8 bg-[#0b0e14] px-6 font-mono text-[#c9d1d9]">
-        <pre className="text-3xl leading-tight text-emerald-300">{SHEEP}</pre>
-        <h1 className="text-center text-4xl font-bold tracking-tight text-white sm:text-5xl">
-          learn-<span className="text-emerald-300">herdr</span>
-        </h1>
-        <p className="max-w-xl text-center text-base leading-relaxed text-[#8b949e]">
-          {LANDING.tagline}{" "}
-          <a href="https://herdr.dev" className="text-emerald-300 underline" target="_blank" rel="noreferrer">
-            herdr.dev →
-          </a>
-        </p>
-        <ul className="grid max-w-xl grid-cols-1 gap-2 text-sm text-[#8b949e] sm:grid-cols-2">
-          <li>🐑 {LESSONS.length} hands-on lessons</li>
-          {LANDING.bullets.slice(1).map((b) => (
-            <li key={b}>{b}</li>
-          ))}
-        </ul>
+      <main className="flex min-h-screen flex-col items-center justify-center gap-6 bg-[#0b0e14] px-6 font-mono text-[#c9d1d9]">
+        <Image
+          src="/herdr-logo.svg"
+          alt="Herdr"
+          width={144}
+          height={144}
+          priority
+          className="rounded-3xl shadow-2xl shadow-black/40"
+        />
+        <div className="text-center">
+          <h1 className="text-4xl font-bold tracking-tight text-white sm:text-5xl">
+            learn-<span className="text-emerald-300">herdr</span>
+          </h1>
+          <p className="mt-4 max-w-xl text-base leading-relaxed text-[#8b949e]">
+            {LANDING.tagline}
+          </p>
+        </div>
         <button
           onClick={boot}
           className="rounded-lg bg-emerald-400 px-8 py-3 text-lg font-bold text-black transition hover:bg-emerald-300"
         >
           {LANDING.cta}
         </button>
-        <p className="text-xs text-[#59616b]">{LANDING.bootNote}</p>
+        <p className="text-center text-xs text-[#59616b]">
+          {LESSONS.length} guided exercises · {LANDING.bootNote}
+        </p>
+        <a
+          href="https://herdr.dev"
+          className="text-xs text-emerald-300 underline underline-offset-4"
+          target="_blank"
+          rel="noreferrer"
+        >
+          herdr.dev →
+        </a>
       </main>
     );
   }
@@ -390,7 +430,13 @@ export default function Game() {
   if (phase === "booting") {
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-8 bg-[#0b0e14] px-6 font-mono text-[#c9d1d9]">
-        <pre className="animate-pulse text-2xl leading-tight text-emerald-300">{SHEEP}</pre>
+        <Image
+          src="/herdr-logo.svg"
+          alt="Herdr"
+          width={96}
+          height={96}
+          className="animate-pulse rounded-2xl"
+        />
         {!bootError ? (
           <div className="flex flex-col gap-3">
             {BOOT_STEPS.map((s, i) => (
@@ -421,7 +467,13 @@ export default function Game() {
     const passed = passedIds.size;
     return (
       <main className="flex min-h-screen flex-col items-center justify-center gap-6 bg-[#0b0e14] px-6 font-mono text-[#c9d1d9]">
-        <pre className="text-3xl leading-tight text-emerald-300">{SHEEP}</pre>
+        <Image
+          src="/herdr-logo.svg"
+          alt="Herdr"
+          width={112}
+          height={112}
+          className="rounded-2xl"
+        />
         <h1 className="text-4xl font-bold text-white">{ENDED.title}</h1>
         <p className="text-lg text-[#8b949e]">
           {passed}/{LESSONS.length} lessons · <span className="text-emerald-300">{xp} XP</span> of {TOTAL_XP}
@@ -462,10 +514,14 @@ export default function Game() {
     arr.push(l);
     chapterLessons.set(l.chapter, arr);
   }
-  const terminalLocked = isTerminalLocked(staging, stagingError);
+  const terminalLocked = isTerminalLocked(staging, stagingError, terminalPainted);
+  const terminalLoading = !stagingError && (staging || !terminalPainted);
 
   return (
-    <main className="flex h-screen flex-col bg-[#0b0e14] font-mono text-[#c9d1d9]">
+    <main
+      className="flex h-screen flex-col bg-[#0b0e14] font-mono text-[#c9d1d9]"
+      data-sandbox-name={sandbox?.sandboxName}
+    >
       {/* header */}
       <header className="flex items-center gap-4 border-b border-[#21262d] px-4 py-2">
         <span className="text-sm font-bold text-white">
@@ -635,8 +691,8 @@ export default function Game() {
           {/* terminal */}
           <div
             className="relative min-h-0 flex-1 bg-black p-1"
-            data-terminal-state={staging ? "loading" : stagingError ? "error" : "ready"}
-            aria-busy={staging}
+            data-terminal-state={stagingError ? "error" : terminalLoading ? "loading" : "ready"}
+            aria-busy={terminalLoading}
           >
             {terminalLocked && (
               <div
@@ -645,15 +701,17 @@ export default function Game() {
                 aria-live="polite"
               >
                 <div className="flex max-w-md flex-col items-center gap-3 rounded-lg border border-[#30363d] bg-[#0d1117] px-8 py-6 text-center shadow-2xl">
-                  {staging ? (
+                  {terminalLoading ? (
                     <>
                       <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#30363d] border-t-emerald-300" />
                       <div>
                         <p className="text-sm font-bold text-white">
-                          Preparing {lesson?.title ?? "the next lesson"}…
+                          {staging
+                            ? `Preparing ${lesson?.title ?? "the next exercise"}…`
+                            : "Opening the terminal…"}
                         </p>
                         <p className="mt-1 text-xs text-[#8b949e]">
-                          Terminal input is paused while the exercise gets ready.
+                          Input stays paused until the terminal is visibly ready.
                         </p>
                       </div>
                     </>

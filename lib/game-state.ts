@@ -2,9 +2,10 @@ export type TerminalDimensions = { cols: number; rows: number };
 
 export function isTerminalLocked(
   staging: boolean,
-  stagingError: string | null
+  stagingError: string | null,
+  terminalPainted: boolean
 ): boolean {
-  return staging || stagingError !== null;
+  return staging || stagingError !== null || !terminalPainted;
 }
 
 /** A one-row resize nudge makes Herdr redraw after the terminal unlocks. */

@@ -1,6 +1,6 @@
 /**
  * All player-facing UI copy lives here so tests can guarantee it stays free
- * of implementation details (how the game is built is nobody's business).
+ * of implementation details (how the exercises are built is nobody's business).
  */
 
 export const BOOT_STEPS = [
@@ -12,15 +12,9 @@ export const BOOT_STEPS = [
 
 export const LANDING = {
   tagline:
-    "An interactive game that teaches you herdr — the terminal workspace manager for AI coding agents. No install, no simulation: a real, live herdr session opens right in your browser, and every exercise is checked against what you actually do.",
-  bullets: [
-    "🐑 hands-on lessons",
-    "⌨️ every default keybinding",
-    "🧪 exercises verified live as you play",
-    "⚡ tabs · panes · workspaces · zoom · CLI",
-  ],
-  cta: "Start the game →",
-  bootNote: "sets up a private playground just for you — usually a few seconds",
+    "Hands-on exercises for learning herdr, the terminal workspace manager for AI coding agents.",
+  cta: "Start the exercises →",
+  bootNote: "a private playground, usually ready in a few seconds",
 } as const;
 
 export const BOOTING = {
@@ -40,11 +34,11 @@ export const ENDED = {
   blurb:
     "You detached from a live herdr session — the mark of a true shepherd. Install herdr on your own machine with:",
   installCmd: "curl -fsSL https://herdr.dev/install.sh | sh",
-  playAgain: "Play again",
+  playAgain: "Start over",
 } as const;
 
 export const META = {
   title: "learn-herdr — master the herd",
   description:
-    "Learn herdr, the terminal workspace manager for AI coding agents, in an interactive hands-on game — right in your browser.",
+    "Learn herdr, the terminal workspace manager for AI coding agents, through hands-on exercises in your browser.",
 } as const;

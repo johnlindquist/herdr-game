@@ -1,6 +1,6 @@
 # learn-herdr
 
-An interactive browser game for learning [herdr](https://herdr.dev), the terminal workspace manager for AI coding agents.
+Interactive browser exercises for learning [herdr](https://herdr.dev), the terminal workspace manager for AI coding agents.
 
 The curriculum contains 34 hands-on lessons covering:
 

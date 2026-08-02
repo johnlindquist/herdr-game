@@ -6,15 +6,19 @@ import {
 
 describe("terminal transition lock", () => {
   it("locks while a lesson is staging", () => {
-    expect(isTerminalLocked(true, null)).toBe(true);
+    expect(isTerminalLocked(true, null, false)).toBe(true);
   });
 
   it("stays locked when setup fails", () => {
-    expect(isTerminalLocked(false, "setup failed")).toBe(true);
+    expect(isTerminalLocked(false, "setup failed", true)).toBe(true);
   });
 
-  it("unlocks only after setup succeeds", () => {
-    expect(isTerminalLocked(false, null)).toBe(false);
+  it("stays locked until terminal rows have painted", () => {
+    expect(isTerminalLocked(false, null, false)).toBe(true);
+  });
+
+  it("unlocks only after setup and the first visible terminal paint", () => {
+    expect(isTerminalLocked(false, null, true)).toBe(false);
   });
 
   it("nudges one row and restores the measured terminal size", () => {
