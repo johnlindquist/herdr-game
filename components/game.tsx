@@ -13,6 +13,7 @@ import {
   type Lesson,
 } from "@/lib/lessons";
 import { BOOT_STEPS, LANDING, BOOTING, BADGES, ENDED } from "@/lib/copy";
+import { isTerminalLocked } from "@/lib/game-state";
 import { stageLesson, fetchAgents, fetchSnapshot } from "@/lib/stage";
 
 type Phase = "landing" | "booting" | "playing" | "ended";
@@ -69,6 +70,17 @@ export default function Game() {
 
   const lesson: Lesson | undefined = LESSONS[lessonIdx];
 
+  const startStaging = useCallback(() => {
+    stagingRef.current = true;
+    stagingErrorRef.current = null;
+    setStagingError(null);
+    setStaging(true);
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.closest(".wterm")) {
+      active.blur();
+    }
+  }, []);
+
   // ── boot ──────────────────────────────────────────────────────────────────
   const boot = useCallback(async () => {
     setPhase("booting");
@@ -84,15 +96,14 @@ export default function Game() {
       if (!res.ok) throw new Error(body.error || `boot failed (${res.status})`);
       clearInterval(stepTimer);
       setBootStep(BOOT_STEPS.length - 1);
-      setStagingError(null);
-      setStaging(true);
+      startStaging();
       setSandbox(body as SandboxInfo);
       setPhase("playing");
     } catch (err) {
       clearInterval(stepTimer);
       setBootError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [startStaging]);
 
   // stop sandbox on tab close (best effort)
   useEffect(() => {
@@ -138,15 +149,14 @@ export default function Game() {
       setPhase("ended");
       return;
     }
-    setStagingError(null);
-    setStaging(true);
+    startStaging();
     setLessonIdx(idx + 1);
     setStatus("active");
     setShowHint(false);
     inputBufRef.current = "";
     baselineRef.current = null;
     agentBaselineRef.current = null;
-  }, []);
+  }, [startStaging]);
 
   const skipLesson = advance;
 
@@ -169,15 +179,14 @@ export default function Game() {
   /** Sidebar navigation: jump straight to any lesson. */
   const jumpToLesson = useCallback((idx: number) => {
     if (idx < 0 || idx >= LESSONS.length || idx === lessonIdxRef.current) return;
-    setStagingError(null);
-    setStaging(true);
+    startStaging();
     setLessonIdx(idx);
     setStatus("active");
     setShowHint(false);
     inputBufRef.current = "";
     baselineRef.current = null;
     agentBaselineRef.current = null;
-  }, []);
+  }, [startStaging]);
 
   // Stage the lesson's starting state (e.g. open multiple panes before Zoom
   // or Resize), then capture the baseline snapshot the checks compare against.
@@ -192,12 +201,18 @@ export default function Game() {
         baselineRef.current = base;
         agentBaselineRef.current = agents;
         inputBufRef.current = "";
+        stagingErrorRef.current = null;
         setStagingError(null);
       } catch (err) {
         if (cancelled) return;
-        setStagingError(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        stagingErrorRef.current = message;
+        setStagingError(message);
       } finally {
-        if (!cancelled) setStaging(false);
+        if (!cancelled) {
+          stagingRef.current = false;
+          setStaging(false);
+        }
       }
     })();
     return () => {
@@ -303,14 +318,14 @@ export default function Game() {
 
   const handleData = useCallback(
     (data: string) => {
+      if (stagingRef.current || stagingErrorRef.current) return;
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(data);
       }
-      // rolling input buffer for keystroke-checked lessons
+      // rolling input buffer for key-checked lessons
       inputBufRef.current = (inputBufRef.current + data).slice(-2000);
       const l = LESSONS[lessonIdxRef.current];
       if (phaseRef.current !== "playing" || statusRef.current !== "active" || !l) return;
-      if (stagingRef.current || stagingErrorRef.current) return;
       const c = l.check;
       const hit =
         (c.type === "keyseq" && c.seqs.some((s) => inputBufRef.current.includes(s))) ||
@@ -434,6 +449,7 @@ export default function Game() {
     arr.push(l);
     chapterLessons.set(l.chapter, arr);
   }
+  const terminalLocked = isTerminalLocked(staging, stagingError);
 
   return (
     <main className="flex h-screen flex-col bg-[#0b0e14] font-mono text-[#c9d1d9]">
@@ -541,8 +557,7 @@ export default function Game() {
                       <button
                         type="button"
                         onClick={() => {
-                          setStagingError(null);
-                          setStaging(true);
+                          startStaging();
                           setStageAttempt((attempt) => attempt + 1);
                         }}
                         className="ml-auto rounded bg-red-200 px-2 py-1 font-bold text-red-950 hover:bg-white"
@@ -605,19 +620,70 @@ export default function Game() {
           )}
 
           {/* terminal */}
-          <div className="min-h-0 flex-1 bg-black p-1">
-            <Terminal
-              ref={ref}
-              cols={100}
-              rows={30}
-              autoResize
-              cursorBlink
-              onReady={handleReady}
-              onData={handleData}
-              onResize={handleResize}
-              className="h-full w-full"
-              style={{ borderRadius: 0, boxShadow: "none", padding: 4, height: "100%" }}
-            />
+          <div
+            className="relative min-h-0 flex-1 bg-black p-1"
+            data-terminal-state={staging ? "loading" : stagingError ? "error" : "ready"}
+            aria-busy={staging}
+          >
+            {terminalLocked && (
+              <div
+                className="absolute inset-1 z-20 flex items-center justify-center bg-[#080b10]/90 backdrop-blur-[2px]"
+                role={stagingError ? "alert" : "status"}
+                aria-live="polite"
+              >
+                <div className="flex max-w-md flex-col items-center gap-3 rounded-lg border border-[#30363d] bg-[#0d1117] px-8 py-6 text-center shadow-2xl">
+                  {staging ? (
+                    <>
+                      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#30363d] border-t-emerald-300" />
+                      <div>
+                        <p className="text-sm font-bold text-white">
+                          Preparing {lesson?.title ?? "the next lesson"}…
+                        </p>
+                        <p className="mt-1 text-xs text-[#8b949e]">
+                          Terminal input is paused while the exercise gets ready.
+                        </p>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <span className="text-xl text-red-300">!</span>
+                      <div>
+                        <p className="text-sm font-bold text-red-200">Exercise setup paused</p>
+                        <p className="mt-1 text-xs text-[#8b949e]">{stagingError}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          startStaging();
+                          setStageAttempt((attempt) => attempt + 1);
+                        }}
+                        className="rounded bg-red-200 px-3 py-1.5 text-xs font-bold text-red-950 hover:bg-white"
+                      >
+                        Retry setup
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+            <div
+              className={`h-full w-full transition duration-200 ${terminalLocked ? "opacity-35 grayscale" : "opacity-100"}`}
+              inert={terminalLocked ? true : undefined}
+              aria-hidden={terminalLocked}
+            >
+              <Terminal
+                ref={ref}
+                cols={100}
+                rows={30}
+                autoResize
+                cursorBlink
+                onReady={handleReady}
+                onData={handleData}
+                onResize={handleResize}
+                className="h-full w-full"
+                style={{ borderRadius: 0, boxShadow: "none", padding: 4, height: "100%" }}
+              />
+            </div>
           </div>
         </section>
       </div>
