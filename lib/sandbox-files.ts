@@ -270,6 +270,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 
 server.on("upgrade", (req, socket, head) => {
+  socket.on("error", () => {});
   if ((req.url || "").startsWith("/term")) {
     wss.handleUpgrade(req, socket, head, (ws) => handleTerm(ws));
   } else {
@@ -277,15 +278,44 @@ server.on("upgrade", (req, socket, head) => {
   }
 });
 
+function normalizeDimensions(cols, rows) {
+  const safeCols = Number.isFinite(cols) ? Math.trunc(cols) : 100;
+  const safeRows = Number.isFinite(rows) ? Math.trunc(rows) : 30;
+  return {
+    cols: Math.min(300, Math.max(80, safeCols)),
+    rows: Math.min(120, Math.max(24, safeRows)),
+  };
+}
+
 function handleTerm(ws) {
   let p = null;
+  let cleaned = false;
+  const initialResizeTimer = setTimeout(() => {
+    if (!p && ws.readyState === 1) ws.close(4408, "initial resize timeout");
+  }, 5000);
+
+  function cleanupPty() {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(initialResizeTimer);
+    const activePty = p;
+    p = null;
+    if (activePty) {
+      try {
+        activePty.kill();
+      } catch (e) {}
+    }
+  }
 
   function spawnHerdr(cols, rows) {
+    if (cleaned) return;
+    const dimensions = normalizeDimensions(cols, rows);
+    clearTimeout(initialResizeTimer);
     try {
       p = pty.spawn(HERDR, [], {
         name: "xterm-256color",
-        cols,
-        rows,
+        cols: dimensions.cols,
+        rows: dimensions.rows,
         cwd: PLAYGROUND,
         env: Object.assign({}, process.env, {
           HOME,
@@ -299,45 +329,48 @@ function handleTerm(ws) {
       const msg = err instanceof Error ? err.message : String(err);
       if (ws.readyState === 1) {
         ws.send("\r\n\x1b[31mfailed to launch herdr: " + msg + "\x1b[0m\r\n");
-        ws.close();
+        ws.close(4500, "herdr launch failed");
       }
       return;
     }
-    p.onData((d) => {
-      if (ws.readyState === 1) ws.send(d);
+    const spawnedPty = p;
+    spawnedPty.onData((d) => {
+      if (!cleaned && ws.readyState === 1) ws.send(d);
     });
-    p.onExit(() => {
+    spawnedPty.onExit(() => {
+      if (p === spawnedPty) p = null;
       try {
-        if (ws.readyState === 1) {
+        if (!cleaned && ws.readyState === 1) {
           ws.send("\r\n\x1b[90m[herdr detached — session preserved]\x1b[0m\r\n");
-          ws.close();
+          ws.close(1000, "herdr exited");
         }
       } catch (e) {}
     });
   }
 
   ws.on("message", (msg) => {
+    if (cleaned) return;
     const input = typeof msg === "string" ? msg : msg.toString("utf-8");
     if (input.startsWith("\x1b[RESIZE:")) {
       const m = input.match(/^\x1b\[RESIZE:(\d+);(\d+)\]$/);
       if (m) {
-        const cols = parseInt(m[1], 10);
-        const rows = parseInt(m[2], 10);
-        if (!p) spawnHerdr(cols, rows);
-        else p.resize(cols, rows);
+        const dimensions = normalizeDimensions(
+          parseInt(m[1], 10),
+          parseInt(m[2], 10)
+        );
+        if (!p) spawnHerdr(dimensions.cols, dimensions.rows);
+        else p.resize(dimensions.cols, dimensions.rows);
         return;
       }
     }
     if (p) p.write(input);
   });
 
-  ws.on("close", () => {
-    if (p) {
-      try {
-        p.kill();
-      } catch (e) {}
-    }
+  ws.on("error", () => {
+    cleanupPty();
+    if (ws.readyState === 1) ws.close(1011, "terminal bridge error");
   });
+  ws.on("close", cleanupPty);
 }
 
 server.listen(PORT, () => {

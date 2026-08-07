@@ -42,6 +42,20 @@ describe("bridge command boundary", () => {
     expect(isSafeStageCommand(["agent", "start", "anything"])).toBe(false);
     expect(BRIDGE_SOURCE).toContain('mode !== "ready" && mode !== "claude-blocked"');
   });
+
+  it("floors initial PTY dimensions and bounds resize input", () => {
+    expect(BRIDGE_SOURCE).toContain("Math.max(80, safeCols)");
+    expect(BRIDGE_SOURCE).toContain("Math.max(24, safeRows)");
+    expect(BRIDGE_SOURCE).toContain("p.resize(dimensions.cols, dimensions.rows)");
+  });
+
+  it("closes inert and failed terminal connections with diagnostic reasons", () => {
+    expect(BRIDGE_SOURCE).toContain('ws.close(4408, "initial resize timeout")');
+    expect(BRIDGE_SOURCE).toContain('ws.close(4500, "herdr launch failed")');
+    expect(BRIDGE_SOURCE).toContain('ws.close(1000, "herdr exited")');
+    expect(BRIDGE_SOURCE).toContain('ws.close(1011, "terminal bridge error")');
+    expect(BRIDGE_SOURCE).toContain("if (cleaned) return");
+  });
 });
 
 describe("credential-free practice agents", () => {

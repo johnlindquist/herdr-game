@@ -29,6 +29,14 @@ export const BADGES = {
   reconnect: "Reconnect",
 } as const;
 
+export const TERMINAL = {
+  connecting: "Connecting to the terminal…",
+  opening: "Opening the terminal…",
+  retrying: "Connection interrupted — reconnecting…",
+  failed: "Could not open the terminal",
+  reconnect: "Reconnect terminal",
+} as const;
+
 export const ENDED = {
   title: "You herded it! 🎉",
   blurb:

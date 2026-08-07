@@ -2,7 +2,8 @@
 import { spawnSync } from "node:child_process";
 
 const base = (process.argv[2] || "http://localhost:3000").replace(/\/$/, "");
-const session = "herdr-ui-smoke";
+const session = `herdr-ui-smoke-${process.pid}`;
+const injectConnectionFaults = /^https?:\/\/(localhost|127\.0\.0\.1)(?::|\/|$)/.test(base);
 
 function sleep(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -76,6 +77,9 @@ const hasVisibleTerminal = `
   })()
 `;
 
+let primaryError = null;
+let teardownError = null;
+
 try {
   browser(["close"], { allowFailure: true });
   browser(["open", base]);
@@ -86,14 +90,57 @@ try {
     {
       input: `(() => {
         globalThis.__terminalRenderViolations = 0;
+        globalThis.__terminalConnectionStates = [];
+        globalThis.__termSockets = [];
+        globalThis.__failAllTermSockets = false;
+        globalThis.__sandboxName = null;
+        const nativeFetch = globalThis.fetch.bind(globalThis);
+        globalThis.fetch = async (...args) => {
+          const response = await nativeFetch(...args);
+          const input = args[0];
+          const url = typeof input === 'string' ? input : input?.url;
+          const init = args[1];
+          const method = (init?.method || (typeof input !== 'string' ? input?.method : 'GET') || 'GET').toUpperCase();
+          if (url?.endsWith('/api/sandbox') && method === 'POST' && response.ok) {
+            response.clone().json().then((body) => {
+              if (body?.sandboxName) globalThis.__sandboxName = body.sandboxName;
+            }).catch(() => {});
+          }
+          return response;
+        };
         globalThis.__terminalRenderAudit = setInterval(() => {
+          const main = document.querySelector('main[data-sandbox-name]');
+          if (main?.dataset.sandboxName) globalThis.__sandboxName = main.dataset.sandboxName;
           const shell = document.querySelector('[data-terminal-state]');
+          const connection = shell?.dataset.terminalConnection;
+          if (connection && globalThis.__terminalConnectionStates.at(-1) !== connection) {
+            globalThis.__terminalConnectionStates.push(connection);
+          }
           if (shell?.dataset.terminalState !== 'ready') return;
           const rows = Array.from(shell.querySelectorAll('.wterm .term-row'));
           if (!rows.some((row) => row.textContent.trim().length > 0)) {
             globalThis.__terminalRenderViolations += 1;
           }
         }, 16);
+
+        if (${injectConnectionFaults}) {
+          const NativeWebSocket = globalThis.WebSocket;
+          let firstTerminalSocket = true;
+          globalThis.WebSocket = class SmokeWebSocket extends NativeWebSocket {
+            constructor(...args) {
+              super(...args);
+              const isTerminal = String(args[0]).endsWith('/term');
+              if (!isTerminal) return;
+              globalThis.__termSockets.push(this);
+              this.addEventListener('open', () => {
+                if (firstTerminalSocket || globalThis.__failAllTermSockets) {
+                  firstTerminalSocket = false;
+                  setTimeout(() => this.close(4100, 'ui smoke injected failure'), 0);
+                }
+              });
+            }
+          };
+        }
         return true;
       })();`,
     }
@@ -108,6 +155,53 @@ try {
   ]);
   browser(["find", "text", "Start the exercises →", "click", "--exact"]);
   waitFor(hasVisibleTerminal, 180_000, "the initial painted terminal");
+
+  if (injectConnectionFaults) {
+    waitFor(
+      `(globalThis.__termSockets?.length ?? 0) >= 2 && globalThis.__terminalConnectionStates?.includes('retry-wait')`,
+      15_000,
+      "automatic recovery from the injected first connection failure"
+    );
+
+    browser(
+      ["eval", "--stdin"],
+      {
+        input: `(() => {
+          const socket = globalThis.__termSockets?.at(-1);
+          if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('no healthy socket to close');
+          socket.close(4101, 'ui smoke healthy-socket interruption');
+          return true;
+        })();`,
+      }
+    );
+    waitFor(
+      `document.querySelector('[data-terminal-connection]')?.dataset.terminalConnection !== 'ready'`,
+      5_000,
+      "the recovery state after a healthy socket closes"
+    );
+    waitFor(hasVisibleTerminal, 30_000, "automatic recovery from a later disconnect");
+
+    browser(
+      ["eval", "--stdin"],
+      {
+        input: `(() => {
+          globalThis.__failAllTermSockets = true;
+          const socket = globalThis.__termSockets?.at(-1);
+          if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('no socket for exhaustion test');
+          socket.close(4102, 'ui smoke exhaustion');
+          return true;
+        })();`,
+      }
+    );
+    waitFor(
+      `document.querySelector('[data-terminal-connection]')?.dataset.terminalConnection === 'exhausted' && document.querySelector('[data-terminal-state]')?.getAttribute('aria-busy') === 'false' && Array.from(document.querySelectorAll('button')).some((button) => button.textContent.trim() === 'Reconnect terminal')`,
+      60_000,
+      "a non-spinning terminal recovery action after retries exhaust"
+    );
+    browser(["eval", "globalThis.__failAllTermSockets = false; true"]);
+    browser(["find", "text", "Reconnect terminal", "click", "--exact"]);
+    waitFor(hasVisibleTerminal, 30_000, "manual recovery after retry exhaustion");
+  }
 
   browser(["find", "text", "Zoom!", "click", "--exact"]);
   waitFor(
@@ -132,27 +226,43 @@ try {
           rows: rows.length,
           nonBlankRows: rows.filter((row) => row.textContent.trim().length > 0).length,
           blankReadyViolations: globalThis.__terminalRenderViolations ?? 0,
+          connectionStates: globalThis.__terminalConnectionStates ?? [],
+          socketAttempts: globalThis.__termSockets?.length ?? 0,
         };
       })();`,
     }
   );
   console.log(`PASS ui-terminal-render ${evidence}`);
+} catch (error) {
+  primaryError = error;
 } finally {
-  browser(
-    ["eval", "--stdin"],
-    {
-      allowFailure: true,
-      input: `(async () => {
-        const sandboxName = document.querySelector('main[data-sandbox-name]')?.dataset.sandboxName;
-        if (!sandboxName) return { stopped: false, reason: 'no sandbox name' };
-        const response = await fetch('/api/sandbox/stop', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ sandboxName }),
-        });
-        return { stopped: response.ok, sandboxName };
-      })();`,
-    }
-  );
-  browser(["close"], { allowFailure: true });
+  try {
+    browser(
+      ["eval", "--stdin"],
+      {
+        input: `(async () => {
+          clearInterval(globalThis.__terminalRenderAudit);
+          const sandboxName = globalThis.__sandboxName || document.querySelector('main[data-sandbox-name]')?.dataset.sandboxName;
+          if (!sandboxName) return { stopped: false, reason: 'no sandbox was provisioned' };
+          const response = await fetch('/api/sandbox/stop', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sandboxName }),
+          });
+          if (!response.ok) throw new Error('sandbox teardown failed (' + response.status + ')');
+          return { stopped: true, sandboxName };
+        })();`,
+      }
+    );
+  } catch (error) {
+    teardownError = error;
+  } finally {
+    browser(["close"], { allowFailure: true });
+  }
 }
+
+if (primaryError) {
+  if (teardownError) console.error(`WARN ui-smoke teardown also failed: ${teardownError.message}`);
+  throw primaryError;
+}
+if (teardownError) throw teardownError;

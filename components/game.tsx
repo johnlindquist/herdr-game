@@ -13,8 +13,18 @@ import {
   type HerdrSnapshot,
   type Lesson,
 } from "@/lib/lessons";
-import { BOOT_STEPS, LANDING, BOOTING, BADGES, ENDED } from "@/lib/copy";
-import { isTerminalLocked, terminalRedrawMessages } from "@/lib/game-state";
+import { BOOT_STEPS, LANDING, BOOTING, BADGES, TERMINAL as TERMINAL_COPY, ENDED } from "@/lib/copy";
+import {
+  TERMINAL_CONNECT_TIMEOUT_MS,
+  TERMINAL_PAINT_TIMEOUT_MS,
+  nextTerminalRetry,
+  normalizeTerminalDimensions,
+  shouldPassExpectedDetach,
+  terminalPresentation,
+  terminalRedrawMessages,
+  type DetachIntent,
+  type TerminalConnectionState,
+} from "@/lib/game-state";
 import { stageLesson, fetchAgents, fetchSnapshot } from "@/lib/stage";
 
 type Phase = "landing" | "booting" | "playing" | "ended";
@@ -32,8 +42,11 @@ export default function Game() {
   const [xp, setXp] = useState(0);
   const [status, setStatus] = useState<"active" | "passed">("active");
   const [showHint, setShowHint] = useState(false);
-  const [connected, setConnected] = useState(false);
-  const [terminalPainted, setTerminalPainted] = useState(false);
+  const [terminalConnection, setTerminalConnection] = useState<TerminalConnectionState>({
+    status: "waiting",
+    attempt: 0,
+    generation: 0,
+  });
   const [staging, setStaging] = useState(false);
   const [stagingError, setStagingError] = useState<string | null>(null);
   const [stageAttempt, setStageAttempt] = useState(0);
@@ -53,7 +66,19 @@ export default function Game() {
   const passedRef = useRef<Set<string>>(passedIds);
   const stagingRef = useRef(false);
   const stagingErrorRef = useRef<string | null>(null);
-  const terminalPaintedRef = useRef(false);
+  const connectionRef = useRef<TerminalConnectionState>(terminalConnection);
+  const generationRef = useRef(0);
+  const disposedRef = useRef(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const connectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const paintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const redrawTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const healthyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stableGenerationRef = useRef<number | null>(null);
+  const connectFrameRef = useRef<number | null>(null);
+  const paintFrameRef = useRef<number | null>(null);
+  const detachIntentRef = useRef<DetachIntent | null>(null);
+  const connectWsRef = useRef<((wt: WTerm, attempt?: number) => void) | null>(null);
 
   useEffect(() => {
     lessonIdxRef.current = lessonIdx;
@@ -63,17 +88,16 @@ export default function Game() {
     passedRef.current = passedIds;
     stagingRef.current = staging;
     stagingErrorRef.current = stagingError;
-    terminalPaintedRef.current = terminalPainted;
-  }, [lessonIdx, status, sandbox, phase, passedIds, staging, stagingError, terminalPainted]);
+    connectionRef.current = terminalConnection;
+  }, [lessonIdx, status, sandbox, phase, passedIds, staging, stagingError, terminalConnection]);
 
   const lesson: Lesson | undefined = LESSONS[lessonIdx];
 
   const startStaging = useCallback(() => {
     stagingRef.current = true;
     stagingErrorRef.current = null;
-    terminalPaintedRef.current = false;
+    detachIntentRef.current = null;
     setStagingError(null);
-    setTerminalPainted(false);
     setStaging(true);
     const active = document.activeElement;
     if (active instanceof HTMLElement && active.closest(".wterm")) {
@@ -96,9 +120,22 @@ export default function Game() {
       if (!res.ok) throw new Error(body.error || `boot failed (${res.status})`);
       clearInterval(stepTimer);
       setBootStep(BOOT_STEPS.length - 1);
+      const sandboxInfo = body as SandboxInfo;
+      sandboxRef.current = sandboxInfo;
+      const waiting: TerminalConnectionState = {
+        status: "waiting",
+        attempt: 0,
+        generation: generationRef.current,
+      };
+      connectionRef.current = waiting;
+      setTerminalConnection(waiting);
       startStaging();
-      setSandbox(body as SandboxInfo);
+      setSandbox(sandboxInfo);
       setPhase("playing");
+      requestAnimationFrame(() => {
+        const wt = wtRef.current;
+        if (wt) connectWsRef.current?.(wt, 0);
+      });
     } catch (err) {
       clearInterval(stepTimer);
       setBootError(err instanceof Error ? err.message : String(err));
@@ -260,104 +297,289 @@ export default function Game() {
     };
   }, [phase, sandbox, lessonIdx, status, staging, stagingError, lesson, passLesson]);
 
-  // Unlocking can coincide with wterm's initial render or auto-resize. Nudge the
-  // real PTY after the overlay is gone so Herdr repaints visible terminal rows.
-  useEffect(() => {
-    if (phase !== "playing" || staging || stagingError || !connected) return;
-    const frame = requestAnimationFrame(() => {
-      const ws = wsRef.current;
-      const wt = wtRef.current;
-      if (!wt || ws?.readyState !== WebSocket.OPEN) return;
-      const rows = wt.element.querySelectorAll(".term-row");
-      const hasVisibleText = Array.from(rows).some(
-        (row) => (row.textContent ?? "").trim().length > 0
-      );
-      if (hasVisibleText && !terminalPaintedRef.current) {
-        terminalPaintedRef.current = true;
-        setTerminalPainted(true);
+  const setConnection = useCallback((next: TerminalConnectionState) => {
+    connectionRef.current = next;
+    setTerminalConnection(next);
+  }, []);
+
+  const clearConnectionWork = useCallback(() => {
+    for (const timerRef of [
+      retryTimerRef,
+      connectTimerRef,
+      paintTimerRef,
+      redrawTimerRef,
+      healthyTimerRef,
+    ]) {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (connectFrameRef.current !== null) cancelAnimationFrame(connectFrameRef.current);
+    if (paintFrameRef.current !== null) cancelAnimationFrame(paintFrameRef.current);
+    connectFrameRef.current = null;
+    paintFrameRef.current = null;
+  }, []);
+
+  const closeSocket = useCallback((ws: WebSocket | null) => {
+    if (!ws) return;
+    ws.onopen = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+      ws.close();
+    }
+    if (wsRef.current === ws) wsRef.current = null;
+  }, []);
+
+  const failCurrentAttempt = useCallback(
+    (ws: WebSocket | null, generation: number, attempt: number, reason: string) => {
+      if (
+        disposedRef.current ||
+        phaseRef.current !== "playing" ||
+        generationRef.current !== generation ||
+        (ws && wsRef.current !== ws)
+      ) {
+        return;
       }
-      const dims = dimsRef.current ?? { cols: wt.cols, rows: wt.rows };
-      for (const message of terminalRedrawMessages(dims)) ws.send(message);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [phase, lessonIdx, staging, stagingError, connected]);
+      clearConnectionWork();
+      closeSocket(ws);
+      detachIntentRef.current = null;
+      const retry = nextTerminalRetry(attempt);
+      if (!retry) {
+        setConnection({ status: "exhausted", attempt, generation, reason });
+        return;
+      }
+      setConnection({
+        status: "retry-wait",
+        attempt: retry.attempt,
+        generation,
+        reason,
+        retryInMs: retry.delayMs,
+      });
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null;
+        const wt = wtRef.current;
+        if (!disposedRef.current && wt && phaseRef.current === "playing") {
+          connectWsRef.current?.(wt, retry.attempt);
+        }
+      }, retry.delayMs);
+    },
+    [clearConnectionWork, closeSocket, setConnection]
+  );
 
   // ── terminal wiring ──────────────────────────────────────────────────────
   const connectWs = useCallback(
-    (wt: WTerm) => {
+    (wt: WTerm, attempt = 0) => {
       const sb = sandboxRef.current;
-      if (!sb) return;
-      terminalPaintedRef.current = false;
-      setTerminalPainted(false);
-      const wsUrl = sb.url.replace(/^https:/, "wss:").replace(/^http:/, "ws:") + "/term";
-      const ws = new WebSocket(wsUrl);
-      wsRef.current = ws;
-      ws.onopen = () => {
-        setConnected(true);
-        const d = dimsRef.current ?? { cols: wt.cols, rows: wt.rows };
-        ws.send(`\x1b[RESIZE:${d.cols};${d.rows}]`);
-        // Re-sync once the auto-resize has measured the real container —
-        // guarantees herdr redraws at the true grid size.
-        setTimeout(() => {
-          const d2 = dimsRef.current;
-          if (ws.readyState === WebSocket.OPEN && d2) {
-            for (const message of terminalRedrawMessages(d2)) ws.send(message);
+      if (!sb || disposedRef.current || phaseRef.current !== "playing") {
+        setConnection({
+          status: "waiting",
+          attempt,
+          generation: generationRef.current,
+        });
+        return;
+      }
+
+      clearConnectionWork();
+      closeSocket(wsRef.current);
+      detachIntentRef.current = null;
+      const generation = generationRef.current + 1;
+      generationRef.current = generation;
+      stableGenerationRef.current = null;
+      wt.write("\x1b[2J\x1b[H");
+      setConnection({ status: "connecting", attempt, generation });
+
+      // Give wterm's ResizeObserver two frames to measure the mounted grid before
+      // the first resize creates the remote PTY.
+      connectFrameRef.current = requestAnimationFrame(() => {
+        connectFrameRef.current = requestAnimationFrame(() => {
+          connectFrameRef.current = null;
+          if (disposedRef.current || generationRef.current !== generation) return;
+
+          const wsUrl =
+            sb.url.replace(/^https:/, "wss:").replace(/^http:/, "ws:") + "/term";
+          let ws: WebSocket;
+          try {
+            ws = new WebSocket(wsUrl);
+          } catch (error) {
+            failCurrentAttempt(
+              null,
+              generation,
+              attempt,
+              error instanceof Error ? error.message : "Unable to create the terminal connection."
+            );
+            return;
           }
-        }, 800);
-      };
-      ws.onmessage = (event: MessageEvent) => {
-        const data = typeof event.data === "string" ? event.data : "";
-        write(data);
-        if (data && !stagingRef.current && !terminalPaintedRef.current) {
-          const waitForVisibleRows = (attempt: number) => {
-            requestAnimationFrame(() => {
-              if (stagingRef.current || wsRef.current !== ws || terminalPaintedRef.current) return;
-              const rows = wtRef.current?.element.querySelectorAll(".term-row");
-              const hasVisibleText =
-                !!rows && Array.from(rows).some((row) => (row.textContent ?? "").trim().length > 0);
+          wsRef.current = ws;
+
+          let receivedData = false;
+          const isCurrent = () =>
+            !disposedRef.current &&
+            generationRef.current === generation &&
+            wsRef.current === ws;
+
+          const auditPaint = () => {
+            if (!isCurrent()) return;
+            if (receivedData) {
+              const rows = wt.element.querySelectorAll(".term-row");
+              const hasVisibleText = Array.from(rows).some(
+                (row) => (row.textContent ?? "").trim().length > 0
+              );
               if (hasVisibleText) {
-                terminalPaintedRef.current = true;
-                setTerminalPainted(true);
-              } else if (attempt < 120) {
-                setTimeout(() => waitForVisibleRows(attempt + 1), 16);
+                if (paintTimerRef.current) clearTimeout(paintTimerRef.current);
+                if (redrawTimerRef.current) clearTimeout(redrawTimerRef.current);
+                paintTimerRef.current = null;
+                redrawTimerRef.current = null;
+                paintFrameRef.current = null;
+                setConnection({ status: "ready", attempt: 0, generation });
+                healthyTimerRef.current = setTimeout(() => {
+                  if (
+                    generationRef.current === generation &&
+                    wsRef.current === ws &&
+                    ws.readyState === WebSocket.OPEN
+                  ) {
+                    stableGenerationRef.current = generation;
+                  }
+                }, 2_000);
+                return;
               }
-            });
+            }
+            paintFrameRef.current = requestAnimationFrame(auditPaint);
           };
-          waitForVisibleRows(0);
-        }
-      };
-      ws.onclose = () => {
-        terminalPaintedRef.current = false;
-        setTerminalPainted(false);
-        setConnected(false);
-        wsRef.current = null;
-        const l = LESSONS[lessonIdxRef.current];
-        if (
-          phaseRef.current === "playing" &&
-          l?.check.type === "disconnect" &&
-          statusRef.current === "active"
-        ) {
-          passLesson(lessonIdxRef.current);
-        } else {
-          write("\r\n\x1b[90m[disconnected — press Reconnect above]\x1b[0m\r\n");
-        }
-      };
+
+          connectTimerRef.current = setTimeout(() => {
+            failCurrentAttempt(ws, generation, attempt, "The terminal connection timed out.");
+          }, TERMINAL_CONNECT_TIMEOUT_MS);
+
+          ws.onopen = () => {
+            if (!isCurrent()) return;
+            if (connectTimerRef.current) clearTimeout(connectTimerRef.current);
+            connectTimerRef.current = null;
+            setConnection({ status: "awaiting-paint", attempt, generation });
+            const dimensions = normalizeTerminalDimensions(
+              dimsRef.current ?? { cols: wt.cols, rows: wt.rows }
+            );
+            dimsRef.current = dimensions;
+            ws.send(`\x1b[RESIZE:${dimensions.cols};${dimensions.rows}]`);
+            paintTimerRef.current = setTimeout(() => {
+              failCurrentAttempt(
+                ws,
+                generation,
+                attempt,
+                "The terminal connected but did not become visible."
+              );
+            }, TERMINAL_PAINT_TIMEOUT_MS);
+            redrawTimerRef.current = setTimeout(() => {
+              if (!isCurrent() || ws.readyState !== WebSocket.OPEN) return;
+              const measured = normalizeTerminalDimensions(dimsRef.current ?? dimensions);
+              for (const message of terminalRedrawMessages(measured)) ws.send(message);
+            }, 800);
+            auditPaint();
+          };
+          ws.onmessage = (event: MessageEvent) => {
+            if (!isCurrent()) return;
+            const data = typeof event.data === "string" ? event.data : "";
+            if (data) {
+              receivedData = true;
+              write(data);
+            }
+          };
+          ws.onerror = () => {
+            const failureAttempt = stableGenerationRef.current === generation ? 0 : attempt;
+            failCurrentAttempt(
+              ws,
+              generation,
+              failureAttempt,
+              "The terminal connection was interrupted."
+            );
+          };
+          ws.onclose = (event) => {
+            if (!isCurrent()) return;
+            const currentLessonIdx = lessonIdxRef.current;
+            const currentLesson = LESSONS[currentLessonIdx];
+            const expectedDetach = shouldPassExpectedDetach({
+              intent: detachIntentRef.current,
+              generation,
+              lessonIdx: currentLessonIdx,
+              isDetachLesson: currentLesson?.check.type === "disconnect",
+              isActive: statusRef.current === "active",
+              closeCode: event.code,
+              closeReason: event.reason,
+              now: Date.now(),
+            });
+            if (expectedDetach) {
+              clearConnectionWork();
+              wsRef.current = null;
+              detachIntentRef.current = null;
+              setConnection({ status: "detached", attempt, generation });
+              passLesson(currentLessonIdx);
+              return;
+            }
+            const reason = event.reason || `The terminal disconnected (code ${event.code || 1006}).`;
+            const failureAttempt = stableGenerationRef.current === generation ? 0 : attempt;
+            failCurrentAttempt(ws, generation, failureAttempt, reason);
+          };
+        });
+      });
     },
-    [write, passLesson]
+    [clearConnectionWork, closeSocket, failCurrentAttempt, passLesson, setConnection, write]
   );
+
+  useEffect(() => {
+    connectWsRef.current = connectWs;
+  }, [connectWs]);
+
+  // Exercise staging can resize the terminal. Repaint the active PTY after the
+  // overlay leaves without coupling readiness to another incoming data frame.
+  useEffect(() => {
+    if (phase !== "playing" || staging || stagingError) return;
+    const ws = wsRef.current;
+    const wt = wtRef.current;
+    if (!wt || ws?.readyState !== WebSocket.OPEN) return;
+    const frame = requestAnimationFrame(() => {
+      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) return;
+      const dimensions = normalizeTerminalDimensions(
+        dimsRef.current ?? { cols: wt.cols, rows: wt.rows }
+      );
+      for (const message of terminalRedrawMessages(dimensions)) ws.send(message);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [phase, lessonIdx, staging, stagingError]);
 
   const handleReady = useCallback(
     (wt: WTerm) => {
       wtRef.current = wt;
-      connectWs(wt);
+      if (
+        connectionRef.current.status === "waiting" ||
+        connectionRef.current.status === "exhausted"
+      ) {
+        connectWs(wt, 0);
+      }
     },
     [connectWs]
   );
 
   const reconnect = useCallback(() => {
-    if (wsRef.current || !wtRef.current) return;
-    connectWs(wtRef.current);
-  }, [connectWs]);
+    const wt = wtRef.current;
+    if (!wt) return;
+    clearConnectionWork();
+    generationRef.current += 1;
+    closeSocket(wsRef.current);
+    detachIntentRef.current = null;
+    connectWs(wt, 0);
+  }, [clearConnectionWork, closeSocket, connectWs]);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      generationRef.current += 1;
+      clearConnectionWork();
+      closeSocket(wsRef.current);
+      wtRef.current = null;
+      detachIntentRef.current = null;
+    };
+  }, [clearConnectionWork, closeSocket]);
 
   const handleData = useCallback(
     (data: string) => {
@@ -369,6 +591,16 @@ export default function Game() {
       inputBufRef.current = (inputBufRef.current + data).slice(-2000);
       const l = LESSONS[lessonIdxRef.current];
       if (phaseRef.current !== "playing" || statusRef.current !== "active" || !l) return;
+      if (
+        l.check.type === "disconnect" &&
+        (inputBufRef.current.includes("\x02q") || inputBufRef.current.includes("\x02Q"))
+      ) {
+        detachIntentRef.current = {
+          generation: generationRef.current,
+          lessonIdx: lessonIdxRef.current,
+          createdAt: Date.now(),
+        };
+      }
       const c = l.check;
       const hit =
         (c.type === "keyseq" && c.seqs.some((s) => inputBufRef.current.includes(s))) ||
@@ -380,9 +612,10 @@ export default function Game() {
   );
 
   const handleResize = useCallback((cols: number, rows: number) => {
-    dimsRef.current = { cols, rows };
+    const dimensions = normalizeTerminalDimensions({ cols, rows });
+    dimsRef.current = dimensions;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(`\x1b[RESIZE:${cols};${rows}]`);
+      wsRef.current.send(`\x1b[RESIZE:${dimensions.cols};${dimensions.rows}]`);
     }
   }, []);
 
@@ -514,8 +747,19 @@ export default function Game() {
     arr.push(l);
     chapterLessons.set(l.chapter, arr);
   }
-  const terminalLocked = isTerminalLocked(staging, stagingError, terminalPainted);
-  const terminalLoading = !stagingError && (staging || !terminalPainted);
+  const terminalUi = terminalPresentation(
+    terminalConnection,
+    staging,
+    stagingError,
+    lesson?.title
+  );
+  const terminalLocked = terminalUi.locked;
+  const terminalState =
+    stagingError || terminalConnection.status === "exhausted"
+      ? "error"
+      : terminalConnection.status === "ready" && !staging
+        ? "ready"
+        : "loading";
 
   return (
     <main
@@ -541,12 +785,16 @@ export default function Game() {
           <span className="text-xs font-bold text-emerald-300">{xp} XP</span>
           <span
             className={`rounded px-2 py-0.5 text-[10px] font-bold ${
-              connected ? "bg-emerald-900/60 text-emerald-300" : "bg-red-900/60 text-red-300"
+              terminalUi.badge === "LIVE"
+                ? "bg-emerald-900/60 text-emerald-300"
+                : terminalUi.badge === "OFFLINE"
+                  ? "bg-red-900/60 text-red-300"
+                  : "bg-yellow-900/60 text-yellow-200"
             }`}
           >
-            {connected ? BADGES.live : BADGES.offline}
+            {terminalUi.badge}
           </span>
-          {!connected && (
+          {terminalUi.canReconnect && (
             <button
               onClick={reconnect}
               className="rounded bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-black hover:bg-emerald-300"
@@ -691,8 +939,9 @@ export default function Game() {
           {/* terminal */}
           <div
             className="relative min-h-0 flex-1 bg-black p-1"
-            data-terminal-state={stagingError ? "error" : terminalLoading ? "loading" : "ready"}
-            aria-busy={terminalLoading}
+            data-terminal-state={terminalState}
+            data-terminal-connection={terminalConnection.status}
+            aria-busy={terminalUi.busy}
           >
             {terminalLocked && (
               <div
@@ -701,39 +950,39 @@ export default function Game() {
                 aria-live="polite"
               >
                 <div className="flex max-w-md flex-col items-center gap-3 rounded-lg border border-[#30363d] bg-[#0d1117] px-8 py-6 text-center shadow-2xl">
-                  {terminalLoading ? (
-                    <>
-                      <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#30363d] border-t-emerald-300" />
-                      <div>
-                        <p className="text-sm font-bold text-white">
-                          {staging
-                            ? `Preparing ${lesson?.title ?? "the next exercise"}…`
-                            : "Opening the terminal…"}
-                        </p>
-                        <p className="mt-1 text-xs text-[#8b949e]">
-                          Input stays paused until the terminal is visibly ready.
-                        </p>
-                      </div>
-                    </>
+                  {terminalUi.spinner ? (
+                    <div className="h-7 w-7 animate-spin rounded-full border-2 border-[#30363d] border-t-emerald-300" />
                   ) : (
-                    <>
-                      <span className="text-xl text-red-300">!</span>
-                      <div>
-                        <p className="text-sm font-bold text-red-200">Exercise setup paused</p>
-                        <p className="mt-1 text-xs text-[#8b949e]">{stagingError}</p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          startStaging();
-                          setStageAttempt((attempt) => attempt + 1);
-                        }}
-                        className="rounded bg-red-200 px-3 py-1.5 text-xs font-bold text-red-950 hover:bg-white"
-                      >
-                        Retry setup
-                      </button>
-                    </>
+                    <span className="text-xl text-red-300">!</span>
                   )}
+                  <div>
+                    <p className={`text-sm font-bold ${terminalUi.spinner ? "text-white" : "text-red-200"}`}>
+                      {terminalUi.title}
+                    </p>
+                    {terminalUi.detail && (
+                      <p className="mt-1 text-xs text-[#8b949e]">{terminalUi.detail}</p>
+                    )}
+                  </div>
+                  {stagingError ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        startStaging();
+                        setStageAttempt((attempt) => attempt + 1);
+                      }}
+                      className="rounded bg-red-200 px-3 py-1.5 text-xs font-bold text-red-950 hover:bg-white"
+                    >
+                      Retry setup
+                    </button>
+                  ) : terminalUi.canReconnect ? (
+                    <button
+                      type="button"
+                      onClick={reconnect}
+                      className="rounded bg-emerald-400 px-3 py-1.5 text-xs font-bold text-black hover:bg-emerald-300"
+                    >
+                      {TERMINAL_COPY.reconnect}
+                    </button>
+                  ) : null}
                 </div>
               </div>
             )}
